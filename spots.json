@@ -3,7 +3,7 @@
     "id": "angel-statue",
     "name": "捧碗石像",
     "image": "markers/angel-statue.jpg",
-    "min_inliers": 18,
+    "min_inliers": 10,
     "contour": [
       [
         0.5047,
