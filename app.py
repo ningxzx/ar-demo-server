@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from matcher import SpotMatcher
@@ -37,9 +37,9 @@ def reload_spots():
 
 
 @app.post("/api/recognize")
-async def recognize(file: UploadFile = File(...)):
+async def recognize(file: UploadFile = File(...), mode: str = Form("scan")):
     t0 = time.perf_counter()
     data = await file.read()
-    result = matcher.recognize_bytes(data)
+    result = matcher.recognize_bytes(data, fast=(mode == "track"))
     result["elapsedMs"] = round((time.perf_counter() - t0) * 1000, 1)
     return result

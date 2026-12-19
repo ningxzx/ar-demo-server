@@ -94,6 +94,7 @@ class SpotMatcher:
         self.ref_max_side = ref_max_side
         self.query_max_side = query_max_side
         self.sift = cv2.SIFT_create(nfeatures=2500, contrastThreshold=0.03)
+        self.sift_fast = cv2.SIFT_create(nfeatures=900, contrastThreshold=0.04)
         self.clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
         self.bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=False)
         self.homography_method = getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
@@ -176,12 +177,12 @@ class SpotMatcher:
                 seen[tpl.spot_id]["views"] += 1
         return list(seen.values())
 
-    def recognize_bytes(self, image_bytes: bytes) -> dict[str, Any]:
+    def recognize_bytes(self, image_bytes: bytes, fast: bool = False) -> dict[str, Any]:
         arr = np.frombuffer(image_bytes, dtype=np.uint8)
         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if bgr is None:
             return {"matched": False, "reason": "invalid_image"}
-        return self.recognize(bgr)
+        return self.recognize(bgr, fast=fast)
 
     def _match_template(
         self,
@@ -190,17 +191,20 @@ class SpotMatcher:
         q_desc: np.ndarray,
         qw: int,
         qh: int,
+        fast: bool = False,
     ) -> tuple[int, dict[str, Any] | None]:
         matches = self.bf.knnMatch(tpl.descriptors, q_desc, k=2)
         good: list[cv2.DMatch] = []
+        ratio = 0.82 if fast else 0.8
         for pair in matches:
             if len(pair) < 2:
                 continue
             m, n = pair
-            if m.distance < 0.78 * n.distance:
+            if m.distance < ratio * n.distance:
                 good.append(m)
 
-        if len(good) < max(4, tpl.min_inliers):
+        need = 4 if fast else max(4, tpl.min_inliers)
+        if len(good) < need:
             return len(good), None
 
         src_pts = np.array([tpl.keypoints_xy[m.queryIdx] for m in good], dtype=np.float32).reshape(-1, 1, 2)
@@ -210,7 +214,8 @@ class SpotMatcher:
             return 0, None
 
         inliers = int(mask.ravel().sum())
-        if inliers < tpl.min_inliers:
+        min_inliers = max(6, tpl.min_inliers - 3) if fast else max(8, tpl.min_inliers - 2)
+        if inliers < min_inliers:
             return inliers, None
 
         # 校验投影后的外接四边形是否凸且面积合理，排除扭曲误匹配
@@ -245,13 +250,15 @@ class SpotMatcher:
             "corners": norm_corners,
         }
 
-    def recognize(self, bgr: np.ndarray) -> dict[str, Any]:
-        query = _resize_max(bgr, self.query_max_side)
+    def recognize(self, bgr: np.ndarray, fast: bool = False) -> dict[str, Any]:
+        query = _resize_max(bgr, 480 if fast else self.query_max_side)
         qh, qw = query.shape[:2]
         gray = _to_gray_enhanced(query, self.clahe)
-        q_kps, q_desc = self.sift.detectAndCompute(gray, None)
+        detector = self.sift_fast if fast else self.sift
+        q_kps, q_desc = detector.detectAndCompute(gray, None)
         q_desc = _to_rootsift(q_desc)
-        if q_desc is None or len(q_kps) < 8:
+        min_kps = 6 if fast else 8
+        if q_desc is None or len(q_kps) < min_kps:
             return {"matched": False, "reason": "low_texture", "score": 0}
         q_kps_xy = np.array([kp.pt for kp in q_kps], dtype=np.float32)
 
@@ -263,15 +270,19 @@ class SpotMatcher:
             # 正面原图已可靠命中时跳过倾斜模板，保持低延迟
             if not tpl.is_primary and primary_matched:
                 break
+            # 追踪帧优先正面模板；正面没命中再试倾斜视角
+            if fast and best is not None and not tpl.is_primary and best_inliers >= 10:
+                break
 
-            inliers, hit = self._match_template(tpl, q_kps_xy, q_desc, qw, qh)
+            inliers, hit = self._match_template(tpl, q_kps_xy, q_desc, qw, qh, fast=fast)
             if inliers > best_inliers:
                 best_inliers = inliers
             if hit is not None and (best is None or hit["score"] > best["score"]):
                 best = hit
-                if tpl.is_primary and hit["score"] >= max(tpl.min_inliers, 14):
+                primary_need = 8 if fast else max(tpl.min_inliers, 14)
+                if tpl.is_primary and hit["score"] >= primary_need:
                     primary_matched = True
-                elif not tpl.is_primary and hit["score"] >= tpl.min_inliers + 6:
+                elif not tpl.is_primary and hit["score"] >= tpl.min_inliers + (2 if fast else 6):
                     # 倾斜模板已高置信命中，提前结束
                     break
 
